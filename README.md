@@ -38,10 +38,15 @@ Advance's neighbor alltoallv with `STANDARD` or `LOCALITY` and MPI Advance's all
 neighbor alltoallv (init once, then start/wait) or one call per exchange. `-P NAME` labels
 the output rows and `-W none|nearest|all` runs irregular-benchmarking's untimed warmup first.
 `-s SOCKET|NUMA|NODE` calls `MPIL_Set_split` for the STANDARD and LOCALITY arms (old-API builds
-only), like irregular-benchmarking's `-s`; the MPI arm ignores it.
+only), like irregular-benchmarking's `-s`; the MPI arm ignores it. `--mpil-call
+ext|topo|topo-byte` (persistent STANDARD/LOCALITY only) picks the persistent init: `ext`
+(default) passes global column ids to `MPIL_Neighbor_alltoallv_init_ext_topo`, so LOCALITY can
+send a column once per region; `topo` calls `MPIL_Neighbor_alltoallv_init_topo`, which removes
+no duplicates (Cabana's call); `topo-byte` is `topo` with `MPI_BYTE` counts, exactly as Cabana's
+LocalityAware plan passes them. It exists to split the benchmark-vs-ABCG LOCALITY gap.
 ```bash
-<mpi running command> ./benchmarks/benchmark_spmv MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]]
-<mpi running command> ./benchmarks/benchmark_cg_pilot MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]]
+<mpi running command> ./benchmarks/benchmark_spmv MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [--mpil-call ext|topo|topo-byte] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]] [--checkpoints LIST]
+<mpi running command> ./benchmarks/benchmark_cg_pilot MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [--mpil-call ext|topo|topo-byte] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]] [--checkpoints LIST]
 ```
 - `benchmark_spmv` runs only the SpMV halo exchange (pack, exchange, barrier), with no
   multiply, allreduce, or vector math, and checks that every received value is the entry
@@ -93,6 +98,13 @@ only), like irregular-benchmarking's `-s`; the MPI arm ignores it.
   `scripts/barrier-skew.py` (barrier exit skew; for the CG program, the spread of
   iteration starts after its allreduces).
   Needs zlib.
+- `--checkpoints LIST` (comma-separated, increasing, e.g. `1,10,25,50,100,1000`) adds a
+  `cumulative_C` row for each count `C` the run reaches: the total time of the first `C`
+  iterations, window included (min, max, and average over ranks of each rank's running
+  total; the same timer and reduction as `startupWindow` and `timedTotal`, so
+  `cumulative_25` equals `startupWindow` when `k` is 25). Counts past `k + n` are skipped.
+  It gives the time-versus-iterations line more than the two points the totals give,
+  without per-iteration files.
 - Both programs print `-MPI_Wtick:` and `-CLOCK_MONOTONIC resolution (ns):` (the clock
   `MPI_Wtime` reads in Open MPI 4.1 on Linux) with their settings.
 - Both programs print `-source commit:` and `-locality_aware commit:` with their settings,

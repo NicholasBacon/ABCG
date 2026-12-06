@@ -12,17 +12,23 @@
 static const char* usage =
     "usage: benchmark_cg_pilot MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k K] [-n N] [--calc SECONDS]\n"
     "       [-P NAME] [-W none|nearest|all] [--persistent on|off]\n"
+    "       [--mpil-call ext|topo|topo-byte]\n"
     "       [-s SOCKET|NUMA|NODE] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]]\n"
+    "       [--checkpoints LIST]\n"
     "  --calc prints the CG iteration count n that makes startup + q*(k + n) take SECONDS\n"
     "  -P names the output rows (default: the matrix file name); -W is irregular-benchmarking's\n"
     "  untimed warmup; --persistent (STANDARD/LOCALITY, default on) picks MPI Advance's\n"
-    "  persistent neighbor alltoallv or one call per exchange; -s calls MPIL_Set_split (old\n"
+    "  persistent neighbor alltoallv or one call per exchange; --mpil-call (persistent\n"
+    "  only) picks its init: ext (default, global column ids), topo (no ids, Cabana's call), or\n"
+    "  topo-byte (topo with MPI_BYTE counts, exactly as Cabana passes them); -s calls MPIL_Set_split (old\n"
     "  locality_aware API builds only)\n"
     "  --iter-prefix writes PREFIX_NAME_s0.iter.npy, one row per CG iteration reduced over\n"
     "  ranks; --iter-raw adds PREFIX_NAME_s0.raw.npy with every rank's rows (and the clock\n"
     "  offsets); --iter-compress gzips them (.npy.gz)\n"
     "  --max-iter N caps each solve at N iterations (default 500); --ignore-convergence runs\n"
-    "  every solve to the cap whatever its residual\n";
+    "  every solve to the cap whatever its residual\n"
+    "  --checkpoints LIST (comma-separated, increasing) prints cumulative_C, the total time of\n"
+    "  the first C CG iterations (window included), for each C the run reaches\n";
 
 struct IterTimes
 {
@@ -36,6 +42,7 @@ struct IterTimes
     double last_time = 0.0;
     IterLog log;            // --iter-prefix: each iteration's time, as well as the totals
     double last_wall = 0.0; // wall-clock start of the current iteration, when log.on
+    Checkpoints* checkpoints = nullptr; // --checkpoints, timed runs only
 
     // Each iteration is timed from the end of the previous one, so a solve's restart
     // (r = b - A*x and its inner product) is charged to that solve's first iteration.
@@ -47,6 +54,7 @@ struct IterTimes
         if (done < k) window_ms += elapsed;
         else timed_ms += elapsed;
         done++;
+        if (checkpoints) checkpoints->add(done, elapsed);
         if (log.on)
         {
             log.record(last_wall, 0.0, elapsed);
@@ -155,6 +163,8 @@ int main(int argc, char* argv[])
 
     IterTimes times;
     times.k = opt.k;
+    Checkpoints cps(opt.checkpoints);
+    times.checkpoints = &cps;
     long total = opt.k + opt.n;
     times.log.on = !opt.iter_prefix.empty();
     if (times.log.on) times.log.reserve(total);
@@ -219,6 +229,7 @@ int main(int argc, char* argv[])
                       A.send_comm.size_msgs * (double)sizeof(double), residual_diff,
                       (double)compared, (double)times.underflow_restarts};
     print_rows(opt.name, 11, labels, local);
+    print_checkpoint_rows(opt.name, cps);
     if (opt.calc_s > 0) print_calc(opt, times.window_ms, times.timed_ms, opt.n);
     if (times.log.on)
     {

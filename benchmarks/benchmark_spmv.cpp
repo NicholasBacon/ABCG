@@ -12,15 +12,21 @@
 static const char* usage =
     "usage: benchmark_spmv MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k K] [-n N] [--calc SECONDS]\n"
     "       [-P NAME] [-W none|nearest|all] [--persistent on|off]\n"
+    "       [--mpil-call ext|topo|topo-byte]\n"
     "       [-s SOCKET|NUMA|NODE] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]]\n"
+    "       [--checkpoints LIST]\n"
     "  --calc prints the n that makes startup + q*(k + n) take SECONDS (pilot mode)\n"
     "  -P names the output rows (default: the matrix file name); -W is irregular-benchmarking's\n"
     "  untimed warmup; --persistent (STANDARD/LOCALITY, default on) picks MPI Advance's\n"
-    "  persistent neighbor alltoallv or one call per exchange; -s calls MPIL_Set_split (old\n"
+    "  persistent neighbor alltoallv or one call per exchange; --mpil-call (persistent\n"
+    "  only) picks its init: ext (default, global column ids), topo (no ids, Cabana's call), or\n"
+    "  topo-byte (topo with MPI_BYTE counts, exactly as Cabana passes them); -s calls MPIL_Set_split (old\n"
     "  locality_aware API builds only)\n"
     "  --iter-prefix writes PREFIX_NAME_s0.iter.npy, one row per iteration reduced over\n"
     "  ranks; --iter-raw adds PREFIX_NAME_s0.raw.npy with every rank's rows (and the clock\n"
-    "  offsets); --iter-compress gzips them (.npy.gz)\n";
+    "  offsets); --iter-compress gzips them (.npy.gz)\n"
+    "  --checkpoints LIST (comma-separated, increasing) prints cumulative_C, the total time of\n"
+    "  the first C iterations (window included), for each C the run reaches\n";
 
 int main(int argc, char* argv[])
 {
@@ -57,6 +63,7 @@ int main(int argc, char* argv[])
 
     double window_ms = 0.0, timed_ms = 0.0;
     IterLog log;
+    Checkpoints cps(opt.checkpoints);
     log.on = !opt.iter_prefix.empty();
     log.has_apply = true;
     if (log.on) log.reserve(opt.k + opt.n);
@@ -83,6 +90,7 @@ int main(int argc, char* argv[])
         double elapsed = (MPI_Wtime() - t) * 1000.0;
         if (i < opt.k) window_ms += elapsed;
         else timed_ms += elapsed;
+        cps.add(i + 1, elapsed);
         if (log.on) log.record(wall, apply_ms, elapsed);
     }
     if (log.on && opt.iter_raw) log.offsets_after = measure_clock_offsets();
@@ -99,6 +107,7 @@ int main(int argc, char* argv[])
     double local[] = {setup_ms, window_ms, timed_ms, (double)A.send_comm.n_msgs,
                       A.send_comm.size_msgs * (double)sizeof(double), bad};
     print_rows(opt.name, 6, labels, local);
+    print_checkpoint_rows(opt.name, cps);
     if (opt.calc_s > 0) print_calc(opt, window_ms, timed_ms, opt.n);
     if (log.on)
     {

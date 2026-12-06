@@ -17,6 +17,7 @@
 #include <cstring>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <time.h>
 
@@ -36,13 +37,35 @@ struct PilotOptions
     std::string warmup = "none";
     bool persistent = true; // STANDARD/LOCALITY: persistent init/start/wait, or one call per exchange
     std::string split;      // -s SOCKET|NUMA|NODE: MPIL_Set_split, old API only; empty leaves the default
+    std::string mpil_call = "ext"; // --mpil-call ext|topo|topo-byte: SpMVCommMPILPers::Call (persistent only)
     std::string iter_prefix;     // --iter-prefix: record per-iteration times (see IterLog)
     bool iter_raw = false;       // --iter-raw: also every rank's rows
     bool iter_compressed = false; // --iter-compress: gzip the files
+    std::string checkpoint_list;   // --checkpoints, as given
+    std::vector<long> checkpoints; // iteration counts, from the first iteration (window included)
     int max_iter = 500;            // --max-iter: cap on each CG solve (benchmark_cg_pilot only)
     bool ignore_convergence = false; // --ignore-convergence: run every solve to the cap
     bool cg_options = false;       // either of the two was given
 };
+
+// "1,10,25" -> {1, 10, 25}; false unless every entry is a positive integer and the list
+// strictly increases.
+inline bool parse_checkpoints(const std::string& list, std::vector<long>& out)
+{
+    out.clear();
+    size_t pos = 0;
+    while (true)
+    {
+        size_t comma = list.find(',', pos);
+        std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        char* end = nullptr;
+        long v = strtol(item.c_str(), &end, 10);
+        if (item.empty() || *end != '\0' || v < 1 || (!out.empty() && v <= out.back())) return false;
+        out.push_back(v);
+        if (comma == std::string::npos) return true;
+        pos = comma + 1;
+    }
+}
 
 inline PilotOptions parse_pilot_options(int argc, char* argv[], const char* usage)
 {
@@ -60,9 +83,11 @@ inline PilotOptions parse_pilot_options(int argc, char* argv[], const char* usag
         else if (a == "-P" && has_value) opt.name = argv[++i];
         else if (a == "-W" && has_value) opt.warmup = argv[++i];
         else if (a == "-s" && has_value) opt.split = argv[++i];
+        else if (a == "--mpil-call" && has_value) opt.mpil_call = argv[++i];
         else if (a == "--iter-prefix" && has_value) opt.iter_prefix = argv[++i];
         else if (a == "--iter-raw") opt.iter_raw = true;
         else if (a == "--iter-compress") opt.iter_compressed = true;
+        else if (a == "--checkpoints" && has_value) opt.checkpoint_list = argv[++i];
         else if (a == "--max-iter" && has_value)
         {
             opt.max_iter = atoi(argv[++i]);
@@ -92,9 +117,13 @@ inline PilotOptions parse_pilot_options(int argc, char* argv[], const char* usag
     }
     bool arm_ok = opt.arm == "MPI" || opt.arm == "STANDARD" || opt.arm == "LOCALITY";
     bool warmup_ok = opt.warmup == "none" || opt.warmup == "nearest" || opt.warmup == "all";
+    bool call_ok = opt.mpil_call == "ext" ||
+                   ((opt.mpil_call == "topo" || opt.mpil_call == "topo-byte") && opt.arm != "MPI" &&
+                    opt.persistent);
     bool iter_ok = !opt.iter_prefix.empty() || (!opt.iter_raw && !opt.iter_compressed);
-    if (opt.file.empty() || !arm_ok || !warmup_ok || !iter_ok || opt.k < 0 || opt.n < 1 ||
-        opt.max_iter < 1)
+    bool checkpoints_ok = opt.checkpoint_list.empty() || parse_checkpoints(opt.checkpoint_list, opt.checkpoints);
+    if (opt.file.empty() || !arm_ok || !warmup_ok || !call_ok || !iter_ok || !checkpoints_ok || opt.k < 0 ||
+        opt.n < 1 || opt.max_iter < 1)
     {
         if (rank == 0) printf("%s", usage);
         MPI_Abort(MPI_COMM_WORLD, 1);
@@ -187,7 +216,9 @@ inline SpMVComm* make_spmv_comm(const PilotOptions& opt)
     {
         mpil_set_neighbor_init(standard ? NEIGHBOR_ALLTOALLV_INIT_STANDARD
                                         : NEIGHBOR_ALLTOALLV_INIT_LOCALITY);
-        return new SpMVCommMPILPers();
+        return new SpMVCommMPILPers(opt.mpil_call == "topo"        ? SpMVCommMPILPers::TOPO
+                                    : opt.mpil_call == "topo-byte" ? SpMVCommMPILPers::TOPO_BYTE
+                                                                   : SpMVCommMPILPers::EXT);
     }
     if (opt.arm != "MPI")
     {
@@ -235,6 +266,7 @@ inline void print_settings(const PilotOptions& opt, long n, bool cg = false)
         printf("-alltoallv: NEIGHBOR_ALLTOALLV_%s%s\n", opt.persistent ? "INIT_" : "",
                opt.arm.c_str());
         printf("-persistent: %s\n", opt.persistent ? "true" : "false");
+        if (opt.persistent) printf("-mpil call: %s\n", opt.mpil_call.c_str());
     }
     if (!opt.split.empty()) printf("-split: %s\n", opt.split.c_str());
     if (cg)
@@ -248,6 +280,7 @@ inline void print_settings(const PilotOptions& opt, long n, bool cg = false)
         printf("-iter raw: %s\n", opt.iter_raw ? "true" : "false");
         printf("-iter compressed: %s\n", opt.iter_compressed ? "true" : "false");
     }
+    if (!opt.checkpoints.empty()) printf("-checkpoints: %s\n", opt.checkpoint_list.c_str());
     printf("-ranks: %d\n", num_procs);
     // The timer is MPI_Wtime, CLOCK_MONOTONIC in Open MPI 4.1 on Linux.
     timespec monotonic_res{};
@@ -261,7 +294,8 @@ inline void print_settings(const PilotOptions& opt, long n, bool cg = false)
 }
 
 // One "(name)  label  min  max  average" row per value, reduced over ranks.
-inline void print_rows(const std::string& name, int count, const char* labels[], double* local)
+inline void print_rows(const std::string& name, int count, const char* labels[], double* local,
+                       bool header = true)
 {
     int rank, num_procs;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -271,12 +305,48 @@ inline void print_rows(const std::string& name, int count, const char* labels[],
     MPI_Reduce(local, maxs.data(), count, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(local, sums.data(), count, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     if (rank != 0) return;
-    printf("%-20s %-12s %-12s %-12s\n", "Metric", "Min", "Max", "Average");
+    if (header) printf("%-20s %-12s %-12s %-12s\n", "Metric", "Min", "Max", "Average");
     for (int i = 0; i < count; i++)
     {
         printf("(%s)  %-20s %-.6f     %-.6f     %-.6f\n",
                name.c_str(), labels[i], mins[i], maxs[i], sums[i] / num_procs);
     }
+}
+
+// --checkpoints: the running total of iteration times (ms) at each listed iteration count,
+// counted from the first iteration, window included. Counts the run never reaches are
+// not recorded.
+struct Checkpoints
+{
+    const std::vector<long>* at;
+    size_t next = 0;
+    double total_ms = 0.0;
+    std::vector<double> ms; // one per reached count, in order
+
+    explicit Checkpoints(const std::vector<long>& counts) : at(&counts) {}
+    // done: iterations completed, this one included; elapsed: its time in ms.
+    void add(long done, double elapsed)
+    {
+        total_ms += elapsed;
+        if (next < at->size() && done == (*at)[next])
+        {
+            ms.push_back(total_ms);
+            next++;
+        }
+    }
+};
+
+// The checkpoint rows, cumulative_<count>, after print_rows' rows. Every rank ran the same
+// iterations, so every rank reached the same counts.
+inline void print_checkpoint_rows(const std::string& name, const Checkpoints& cps)
+{
+    if (cps.ms.empty()) return;
+    std::vector<std::string> names;
+    std::vector<const char*> labels;
+    for (size_t i = 0; i < cps.ms.size(); i++) names.push_back("cumulative_" + std::to_string((*cps.at)[i]));
+    for (const std::string& s : names) labels.push_back(s.c_str());
+    std::vector<double> local = cps.ms;
+    print_rows(name, (int)local.size(), labels.data(), local.data(), false);
 }
 
 // Solves window = startup + q*k and timed = q*n from the max-over-ranks totals (ms),
