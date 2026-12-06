@@ -14,7 +14,7 @@ static const char* usage =
     "       [-P NAME] [-W none|nearest|all] [--persistent on|off]\n"
     "       [--mpil-call ext|topo|topo-byte]\n"
     "       [-s SOCKET|NUMA|NODE] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]]\n"
-    "       [--checkpoints LIST]\n"
+    "       [--per-iter zero] [--checkpoints LIST]\n"
     "  --calc prints the CG iteration count n that makes startup + q*(k + n) take SECONDS\n"
     "  -P names the output rows (default: the matrix file name); -W is irregular-benchmarking's\n"
     "  untimed warmup; --persistent (STANDARD/LOCALITY, default on) picks MPI Advance's\n"
@@ -25,6 +25,8 @@ static const char* usage =
     "  --iter-prefix writes PREFIX_NAME_s0.iter.npy, one row per CG iteration reduced over\n"
     "  ranks; --iter-raw adds PREFIX_NAME_s0.raw.npy with every rank's rows (and the clock\n"
     "  offsets); --iter-compress gzips them (.npy.gz)\n"
+    "  --per-iter zero prints rank 0's time for every CG iteration after the run, one\n"
+    "  \"per_iter\" line each, in irregular-benchmarking's --per-iter format (apply_ms nan)\n"
     "  --max-iter N caps each solve at N iterations (default 500); --ignore-convergence runs\n"
     "  every solve to the cap whatever its residual\n"
     "  --checkpoints LIST (comma-separated, increasing) prints cumulative_C, the total time of\n"
@@ -166,7 +168,7 @@ int main(int argc, char* argv[])
     Checkpoints cps(opt.checkpoints);
     times.checkpoints = &cps;
     long total = opt.k + opt.n;
-    times.log.on = !opt.iter_prefix.empty();
+    times.log.on = !opt.iter_prefix.empty() || (!opt.per_iter.empty() && rank == 0);
     if (times.log.on) times.log.reserve(total);
     if (times.log.on && opt.iter_raw) times.log.offsets_before = measure_clock_offsets();
     MPI_Barrier(MPI_COMM_WORLD);
@@ -231,7 +233,7 @@ int main(int argc, char* argv[])
     print_rows(opt.name, 11, labels, local);
     print_checkpoint_rows(opt.name, cps);
     if (opt.calc_s > 0) print_calc(opt, times.window_ms, times.timed_ms, opt.n);
-    if (times.log.on)
+    if (!opt.iter_prefix.empty())
     {
         // Rank 0 writes every file, so its elapsed time is the whole cost; printed so a run
         // shows what recording costs between runs.
@@ -239,6 +241,7 @@ int main(int argc, char* argv[])
         write_iter_files(opt.iter_prefix, opt.name, 0, times.log, opt.iter_raw, opt.iter_compressed);
         if (rank == 0) printf("-iter write (s): %.3f\n", MPI_Wtime() - write_start);
     }
+    print_per_iter(opt, times.log);
 
     // Both checks fail the run. The residual check compares the first solve with the
     // reference above; 1e-8 is far below the order-one change a wrong halo value makes.

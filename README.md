@@ -45,8 +45,8 @@ send a column once per region; `topo` calls `MPIL_Neighbor_alltoallv_init_topo`,
 no duplicates (Cabana's call); `topo-byte` is `topo` with `MPI_BYTE` counts, exactly as Cabana's
 LocalityAware plan passes them. It exists to split the benchmark-vs-ABCG LOCALITY gap.
 ```bash
-<mpi running command> ./benchmarks/benchmark_spmv MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [--mpil-call ext|topo|topo-byte] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]] [--checkpoints LIST]
-<mpi running command> ./benchmarks/benchmark_cg_pilot MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [--mpil-call ext|topo|topo-byte] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]] [--checkpoints LIST]
+<mpi running command> ./benchmarks/benchmark_spmv MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [--mpil-call ext|topo|topo-byte] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]] [--per-iter zero] [--checkpoints LIST]
+<mpi running command> ./benchmarks/benchmark_cg_pilot MATRIX.pm [-c MPI|STANDARD|LOCALITY] [-k 25] [-n 100] [--calc 10] [--persistent on|off] [--mpil-call ext|topo|topo-byte] [-P NAME] [-W nearest] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]] [--per-iter zero] [--checkpoints LIST]
 ```
 - `benchmark_spmv` runs only the SpMV halo exchange (pack, exchange, barrier), with no
   multiply, allreduce, or vector math, and checks that every received value is the entry
@@ -98,6 +98,14 @@ LocalityAware plan passes them. It exists to split the benchmark-vs-ABCG LOCALIT
   `scripts/barrier-skew.py` (barrier exit skew; for the CG program, the spread of
   iteration starts after its allreduces).
   Needs zlib.
+- `--per-iter zero` prints, after the run and outside every timed interval, rank 0's own
+  time for every iteration, one line each in irregular-benchmarking's `--per-iter` format:
+  a header `per_iter pattern sample rank gather phase apply_ms iter_ms`, then
+  `per_iter NAME 0 0 GATHER window|timed APPLY_MS ITER_MS`, `GATHER` counting from 0, window
+  first. `benchmark_spmv`'s `apply_ms` is the pack and exchange and `iter_ms` runs through
+  the barrier, so it is about the slowest rank's time; `benchmark_cg_pilot` prints `nan` for
+  `apply_ms` and the whole iteration as `iter_ms`. Only rank 0 records, so the other ranks do
+  no extra work, and no files are written. It combines with `--iter-prefix`.
 - `--checkpoints LIST` (comma-separated, increasing, e.g. `1,10,25,50,100,1000`) adds a
   `cumulative_C` row for each count `C` the run reaches: the total time of the first `C`
   iterations, window included (min, max, and average over ranks of each rank's running

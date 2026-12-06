@@ -11,6 +11,7 @@
 #include <zlib.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +42,7 @@ struct PilotOptions
     std::string iter_prefix;     // --iter-prefix: record per-iteration times (see IterLog)
     bool iter_raw = false;       // --iter-raw: also every rank's rows
     bool iter_compressed = false; // --iter-compress: gzip the files
+    std::string per_iter;        // --per-iter zero: rank 0 prints its own iteration times
     std::string checkpoint_list;   // --checkpoints, as given
     std::vector<long> checkpoints; // iteration counts, from the first iteration (window included)
     int max_iter = 500;            // --max-iter: cap on each CG solve (benchmark_cg_pilot only)
@@ -87,6 +89,7 @@ inline PilotOptions parse_pilot_options(int argc, char* argv[], const char* usag
         else if (a == "--iter-prefix" && has_value) opt.iter_prefix = argv[++i];
         else if (a == "--iter-raw") opt.iter_raw = true;
         else if (a == "--iter-compress") opt.iter_compressed = true;
+        else if (a == "--per-iter" && has_value) opt.per_iter = argv[++i];
         else if (a == "--checkpoints" && has_value) opt.checkpoint_list = argv[++i];
         else if (a == "--max-iter" && has_value)
         {
@@ -121,8 +124,9 @@ inline PilotOptions parse_pilot_options(int argc, char* argv[], const char* usag
                    ((opt.mpil_call == "topo" || opt.mpil_call == "topo-byte") && opt.arm != "MPI" &&
                     opt.persistent);
     bool iter_ok = !opt.iter_prefix.empty() || (!opt.iter_raw && !opt.iter_compressed);
+    bool per_iter_ok = opt.per_iter.empty() || opt.per_iter == "zero";
     bool checkpoints_ok = opt.checkpoint_list.empty() || parse_checkpoints(opt.checkpoint_list, opt.checkpoints);
-    if (opt.file.empty() || !arm_ok || !warmup_ok || !call_ok || !iter_ok || !checkpoints_ok || opt.k < 0 ||
+    if (opt.file.empty() || !arm_ok || !warmup_ok || !call_ok || !iter_ok || !per_iter_ok || !checkpoints_ok || opt.k < 0 ||
         opt.n < 1 || opt.max_iter < 1)
     {
         if (rank == 0) printf("%s", usage);
@@ -280,6 +284,7 @@ inline void print_settings(const PilotOptions& opt, long n, bool cg = false)
         printf("-iter raw: %s\n", opt.iter_raw ? "true" : "false");
         printf("-iter compressed: %s\n", opt.iter_compressed ? "true" : "false");
     }
+    if (!opt.per_iter.empty()) printf("-per iter: %s\n", opt.per_iter.c_str());
     if (!opt.checkpoints.empty()) printf("-checkpoints: %s\n", opt.checkpoint_list.c_str());
     printf("-ranks: %d\n", num_procs);
     // The timer is MPI_Wtime, CLOCK_MONOTONIC in Open MPI 4.1 on Linux.
@@ -452,6 +457,24 @@ struct IterLog
         iter_ms.push_back((float)iter);
     }
 };
+
+// --per-iter zero: after the run, outside every timed interval, rank 0 prints its own time
+// for every iteration in irregular-benchmarking's --per-iter format, "per_iter PATTERN
+// SAMPLE RANK GATHER PHASE APPLY_MS ITER_MS", so one parser reads both programs. GATHER
+// counts from 0, window first. benchmark_cg_pilot has no apply time and prints nan. The
+// lines do not start with "(", so parsers of the summary rows skip them.
+inline void print_per_iter(const PilotOptions& opt, const IterLog& log)
+{
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (opt.per_iter.empty() || rank != 0) return;
+    printf("per_iter pattern sample rank gather phase apply_ms iter_ms\n");
+    for (size_t i = 0; i < log.iter_ms.size(); i++)
+        printf("per_iter %s 0 0 %zu %s %.6f %.6f\n", opt.name.c_str(), i,
+               (long)i < opt.k ? "window" : "timed", log.has_apply ? log.apply_ms[i] : NAN,
+               log.iter_ms[i]);
+    fflush(stdout);
+}
 
 // A numpy .npy (format 1.0) header for packed little-endian records with these fields.
 inline std::string npy_header(const std::vector<std::pair<std::string, std::string>>& fields,

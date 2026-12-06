@@ -14,7 +14,7 @@ static const char* usage =
     "       [-P NAME] [-W none|nearest|all] [--persistent on|off]\n"
     "       [--mpil-call ext|topo|topo-byte]\n"
     "       [-s SOCKET|NUMA|NODE] [--iter-prefix PREFIX [--iter-raw] [--iter-compress]]\n"
-    "       [--checkpoints LIST]\n"
+    "       [--per-iter zero] [--checkpoints LIST]\n"
     "  --calc prints the n that makes startup + q*(k + n) take SECONDS (pilot mode)\n"
     "  -P names the output rows (default: the matrix file name); -W is irregular-benchmarking's\n"
     "  untimed warmup; --persistent (STANDARD/LOCALITY, default on) picks MPI Advance's\n"
@@ -25,6 +25,8 @@ static const char* usage =
     "  --iter-prefix writes PREFIX_NAME_s0.iter.npy, one row per iteration reduced over\n"
     "  ranks; --iter-raw adds PREFIX_NAME_s0.raw.npy with every rank's rows (and the clock\n"
     "  offsets); --iter-compress gzips them (.npy.gz)\n"
+    "  --per-iter zero prints rank 0's apply and iteration time for every iteration after the\n"
+    "  run, one \"per_iter\" line each, in irregular-benchmarking's --per-iter format\n"
     "  --checkpoints LIST (comma-separated, increasing) prints cumulative_C, the total time of\n"
     "  the first C iterations (window included), for each C the run reaches\n";
 
@@ -64,7 +66,7 @@ int main(int argc, char* argv[])
     double window_ms = 0.0, timed_ms = 0.0;
     IterLog log;
     Checkpoints cps(opt.checkpoints);
-    log.on = !opt.iter_prefix.empty();
+    log.on = !opt.iter_prefix.empty() || (!opt.per_iter.empty() && rank == 0);
     log.has_apply = true;
     if (log.on) log.reserve(opt.k + opt.n);
     if (log.on && opt.iter_raw) log.offsets_before = measure_clock_offsets();
@@ -109,7 +111,7 @@ int main(int argc, char* argv[])
     print_rows(opt.name, 6, labels, local);
     print_checkpoint_rows(opt.name, cps);
     if (opt.calc_s > 0) print_calc(opt, window_ms, timed_ms, opt.n);
-    if (log.on)
+    if (!opt.iter_prefix.empty())
     {
         // Rank 0 writes every file, so its elapsed time is the whole cost; printed so a run
         // shows what recording costs between runs.
@@ -117,6 +119,7 @@ int main(int argc, char* argv[])
         write_iter_files(opt.iter_prefix, opt.name, 0, log, opt.iter_raw, opt.iter_compressed);
         if (rank == 0) printf("-iter write (s): %.3f\n", MPI_Wtime() - write_start);
     }
+    print_per_iter(opt, log);
 
     // A wrong halo value fails the run, so a campaign's manifest records it as an error.
     double bad_total;
